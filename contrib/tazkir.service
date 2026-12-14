@@ -1,0 +1,15 @@
+[Unit]
+Description=Tazkir Telegram assistant
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tazkir-assistant
+ExecStart=/usr/bin/python3 -m tazkir
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

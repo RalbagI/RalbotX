@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+config.json
+client*.json
+google-calendar.json
+*.sqlite3*
+*.pem
+*.key
+run.lock
+dist/
