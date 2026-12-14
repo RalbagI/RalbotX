@@ -11,8 +11,8 @@
 3. שכפלו את הריפו והריצו מתוך התיקייה:
 
 ```sh
-git clone https://github.com/RalbagI/tazkir-assistant.git
-cd tazkir-assistant
+git clone --recurse-submodules https://github.com/RalbagI/RalbagX.git
+cd RalbagX
 python3 -m tazkir setup
 python3 -m tazkir
 ```
@@ -20,6 +20,15 @@ python3 -m tazkir
 אשף ההתקנה מבקש אזור זמן, טוקן וקוד צימוד חד־פעמי ששולחים לבוט בשיחה פרטית. רק אותו חשבון יכול לתת לו משימות. סודות נכתבים לקובץ מקומי בהרשאה 0600. אל תריצו כ־root ואל תשתמשו בבוט קיים שמחובר לשירות אחר.
 
 נסו: ״תזכיר לי בעוד 5 דקות להכניס את הכביסה״. בדקו את ההצעה ולחצו אישור. הפקודות `/tasks`, `/reminders`, `/events` מציגות עד 10 פריטים בכל קטגוריה. במקרה של תאריך לא ברור, שלחו שוב את ההודעה עם הפרט החסר.
+
+## Optional bots: Hilan and Cibus
+
+This repository includes two separate projects as pinned Git submodules:
+
+- [Hilan](integrations/hilan): proposes hours for review and approval.
+- [Cibus](integrations/cibus): sends month-end reminders; it does not purchase vouchers.
+
+Clone with the command above, or run `git submodule update --init --recursive` in an existing checkout. Each bot has its own README, Apache-2.0 license, settings and credentials. They are not installed or started by Tazkir and do not share its Telegram bot token, database or calendar permissions. This repository's MIT license covers only its own code.
 
 ### יומן
 

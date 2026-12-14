@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/tazkir-assistant
+WorkingDirectory=%h/RalbagX
 ExecStart=/usr/bin/python3 -m tazkir
 Restart=on-failure
 RestartSec=5

@@ -1,0 +1,6 @@
+[submodule "integrations/hilan"]
+	path = integrations/hilan
+	url = https://github.com/RalbagI/hilan-telegram-bot.git
+[submodule "integrations/cibus"]
+	path = integrations/cibus
+	url = https://github.com/RalbagI/cibus-telegram-bot.git
