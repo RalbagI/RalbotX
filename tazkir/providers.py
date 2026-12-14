@@ -27,7 +27,29 @@ PROMPT = (
 
 
 class VendorError(Exception):
-    pass
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def rate_delay(header, body):
+    for v in (body, header):
+        if type(v) is int and v > 0:
+            return min(v, 3601)
+        if isinstance(v, str) and v.isascii() and v.isdecimal() and len(v) <= 10 and int(v) > 0:
+            return min(int(v), 3601)
+    return 30
+
+
+def decode_object(data):
+    try:
+        out = json.loads(data)
+    except (ValueError, TypeError):
+        raise VendorError("invalid provider response") from None
+    if not isinstance(out, dict):
+        raise VendorError("invalid provider response")
+    return out
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,7 +75,16 @@ def request(url, *, payload=None, body=None, content=None, key=None, timeout=35,
             raise VendorError("response too large")
         return data
     except urllib.error.HTTPError as e:
-        raise VendorError("HTTP " + str(e.code)) from None
+        retry_after = None
+        if e.code == 429:
+            try:
+                parameters = decode_object(e.read(4096)).get("parameters")
+                body_delay = parameters.get("retry_after") if isinstance(parameters, dict) else None
+            except (VendorError, OSError):
+                body_delay = None
+            retry_after = rate_delay(e.headers.get("Retry-After") if e.headers else None, body_delay)
+        e.close()
+        raise VendorError("HTTP " + str(e.code), status=e.code, retry_after=retry_after) from None
     except (OSError, urllib.error.URLError, ValueError):
         raise VendorError("connection failed") from None
 
@@ -76,10 +107,15 @@ class Telegram:
         if not re.fullmatch(r"[0-9]{5,20}:[A-Za-z0-9_-]{20,100}", token):
             raise ValueError("invalid Telegram bot token")
         self.token = token
+        self.bot_id = int(token.split(":", 1)[0])
 
     def call(self, method, **data):
-        out = json.loads(request("https://api.telegram.org/bot" + self.token + "/" + method, payload=data))
-        if not out.get("ok"):
+        out = decode_object(request("https://api.telegram.org/bot" + self.token + "/" + method, payload=data))
+        if out.get("ok") is not True or "result" not in out:
+            if out.get("error_code") == 429:
+                parameters = out.get("parameters")
+                wait = parameters.get("retry_after") if isinstance(parameters, dict) else None
+                raise VendorError("Telegram rate limited", status=429, retry_after=rate_delay(None, wait))
             raise VendorError("Telegram rejected request")
         return out["result"]
 
@@ -98,9 +134,9 @@ class Telegram:
 
     def document(self, chat, data):
         body, content = file_body({"chat_id": str(chat)}, "document", "event.ics", "text/calendar", data)
-        out = json.loads(request("https://api.telegram.org/bot" + self.token + "/sendDocument",
+        out = decode_object(request("https://api.telegram.org/bot" + self.token + "/sendDocument",
                                  body=body, content=content))
-        if not out.get("ok"):
+        if out.get("ok") is not True or "result" not in out:
             raise VendorError("calendar file rejected")
         return out["result"]
 
@@ -111,8 +147,11 @@ class Planner:
 
     def transcript(self, audio):
         body, content = file_body({"model": "gpt-4o-mini-transcribe"}, "file", "voice.ogg", "audio/ogg", audio)
-        return json.loads(request("https://api.openai.com/v1/audio/transcriptions", body=body,
-                                  content=content, key=self.key, timeout=45))["text"]
+        text = decode_object(request("https://api.openai.com/v1/audio/transcriptions", body=body,
+                                     content=content, key=self.key, timeout=45)).get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise VendorError("no transcript")
+        return text
 
     def classify(self, text, photo, now, zone):
         context = "Timezone: " + zone.key + ". Local now: " + now.astimezone(zone).isoformat()
@@ -142,10 +181,14 @@ class Planner:
         payload = {"model": self.model, "store": False, "instructions": PROMPT + "\n" + context,
                    "input": [{"role": "user", "content": parts}], "max_output_tokens": 600,
                    "text": {"format": {"type": "json_schema", "name": "proposal", "strict": True, "schema": SCHEMA}}}
-        out = json.loads(request("https://api.openai.com/v1/responses", payload=payload, key=self.key,
+        out = decode_object(request("https://api.openai.com/v1/responses", payload=payload, key=self.key,
                                  timeout=45, limit=1_000_000))
-        for item in out.get("output", []):
-            for part in item.get("content", []):
-                if part.get("type") == "output_text":
-                    return json.loads(part["text"])
+        if out.get("status") != "completed" or not isinstance(out.get("output"), list):
+            raise VendorError("incomplete proposal")
+        for item in out["output"]:
+            if not isinstance(item, dict) or item.get("type") != "message" or not isinstance(item.get("content"), list):
+                continue
+            for part in item["content"]:
+                if isinstance(part, dict) and part.get("type") == "output_text":
+                    return decode_object(part.get("text"))
         raise VendorError("No structured proposal")

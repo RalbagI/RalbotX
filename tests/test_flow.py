@@ -2,12 +2,14 @@ import datetime as dt
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from tazkir.__main__ import App
+from tazkir.calendar import confirms_event
 from tazkir.core import UTC, Store, ics, validate
-from tazkir.providers import Telegram, VendorError
+from tazkir.providers import Planner, Telegram, VendorError
 
 NOW = dt.datetime(2026, 12, 14, 16, 0, tzinfo=UTC)
 ZONE = ZoneInfo("Asia/Jerusalem")
@@ -182,6 +184,75 @@ class Flow(unittest.TestCase):
         self.a.deliver_due()
         self.assertEqual(len(self.tg.messages), before)
 
+    def test_confirmed_reminder_rate_limit_is_retried_only_after_delay(self):
+        self.a.handle(self.msg())
+        self.a.handle(self.approve())
+        self.now += dt.timedelta(hours=1)
+        send = self.tg.send
+        with patch.object(self.tg, "send", side_effect=VendorError("HTTP 429", status=429, retry_after=120)) as attempt:
+            self.a.deliver_due()
+            self.now += dt.timedelta(seconds=119)
+            self.a.deliver_due()
+            self.assertEqual(attempt.call_count, 1)
+        self.now += dt.timedelta(seconds=1)
+        with patch.object(self.tg, "send", wraps=send) as attempt:
+            self.a.deliver_due()
+            self.a.deliver_due()
+            self.assertEqual(attempt.call_count, 1)
+        self.assertEqual(self.db.by_source(10)["status"], "sent")
+
+    def test_rate_limit_pauses_other_scheduled_deliveries(self):
+        self.a.handle(self.msg())
+        self.a.handle(self.approve())
+        self.a.handle(dict(self.msg(), update_id=44))
+        self.a.handle(self.approve())
+        self.now += dt.timedelta(hours=1)
+        with patch.object(self.tg, "send", side_effect=VendorError("rate", status=429, retry_after=60)) as attempt:
+            self.a.deliver_due()
+            self.a.deliver_due()
+            self.assertEqual(attempt.call_count, 1)
+        self.now += dt.timedelta(seconds=60)
+        self.a.deliver_due()
+        self.assertEqual(self.db.by_source(10)["status"], "sent")
+        self.assertEqual(self.db.by_source(44)["status"], "sent")
+
+    def test_stale_retry_never_sends_outside_delivery_window(self):
+        self.a.handle(self.msg())
+        self.a.handle(self.approve())
+        self.now += dt.timedelta(hours=1)
+        with patch.object(self.tg, "send", side_effect=VendorError("rate", status=429, retry_after=3601)):
+            self.a.deliver_due()
+        self.now += dt.timedelta(seconds=3601)
+        self.a.deliver_due()
+        self.assertEqual(self.db.by_source(10)["status"], "missed")
+
+    def test_cursor_accepts_reseed_after_idle_without_replaying_recent_updates(self):
+        ts = int(NOW.timestamp())
+        self.db.initialize_cursor(5000, ts)
+        self.tg.updates = [self.msg("prior id")]
+        self.a.poll()
+        self.assertEqual(self.p.inputs, [])
+        self.now += dt.timedelta(days=7)
+        self.a.poll()
+        self.assertEqual(len(self.p.inputs), 1)
+        self.assertEqual(self.db.offset(), 11)
+        self.db.initialize_cursor(5000, int(self.now.timestamp()))
+        self.assertEqual(self.db.offset(), 11)
+
+    def test_state_is_tied_to_owner_and_bot(self):
+        self.db.bind(OWNER, 321)
+        self.db.bind(OWNER, 321)
+        with self.assertRaises(ValueError):
+            self.db.bind(OWNER, 987)
+        with self.assertRaises(ValueError):
+            self.db.bind(OWNER + 1, 321)
+
+    def test_malformed_update_does_not_block_valid_message(self):
+        self.tg.updates = [None, {"update_id": "bad"}, self.msg()]
+        with patch.object(self.tg, "call", return_value=self.tg.updates):
+            self.a.poll()
+        self.assertEqual(self.db.offset(), 11)
+
     def test_recovery_and_stale(self):
         self.a.handle(self.msg())
         self.a.handle(self.approve())
@@ -212,6 +283,42 @@ class Validation(unittest.TestCase):
         self.assertTrue(all(len(row) <= 75 for row in data.split(b"\r\n")))
         self.assertEqual(data.split(b"\r\n").count(b"BEGIN:VEVENT"), 1)
         data.decode("utf-8")
+
+    def test_confirmed_rate_limit_keeps_provider_backoff(self):
+        tg = Telegram("123456:" + "X" * 24)
+        with patch("tazkir.providers.request", return_value=b'{"ok":false,"error_code":429,"parameters":{"retry_after":75}}'):
+            with self.assertRaises(VendorError) as result:
+                tg.send(1, "test")
+        self.assertEqual((result.exception.status, result.exception.retry_after), (429, 75))
+
+    def test_incomplete_ai_results_never_become_proposals(self):
+        service = Planner("test", "test")
+        for status in ("failed", "incomplete"):
+            body = {"status": status, "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": json.dumps(plan("task"))}]}]}
+            with patch("tazkir.providers.request", return_value=json.dumps(body).encode()):
+                with self.assertRaises(VendorError):
+                    service.classify("synthetic", None, NOW, ZONE)
+
+    def test_valid_ai_response_is_structured_and_not_stored_by_request(self):
+        service = Planner("test", "test")
+        body = {"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": json.dumps(plan("task"))}]}]}
+        with patch("tazkir.providers.request", return_value=json.dumps(body).encode()) as call:
+            self.assertEqual(service.classify("synthetic", None, NOW, ZONE), plan("task"))
+        sent = call.call_args.kwargs["payload"]
+        self.assertIs(sent["store"], False)
+        self.assertNotIn("tools", sent)
+
+    def test_calendar_confirmation_checks_details_not_only_the_event_id(self):
+        expected = {"id": "event123", "summary": "A", "description": "B",
+                    "start": {"dateTime": "2026-12-14T17:00:00+00:00"},
+                    "end": {"dateTime": "2026-12-14T17:30:00+00:00"}}
+        event = dict(expected, extendedProperties={"private": {"tazkirId": "event123"}},
+                     start={"dateTime": "2026-12-14T19:00:00+02:00"})
+        self.assertTrue(confirms_event(event, expected))
+        for delta in ({"summary": "edited"}, {"status": "cancelled"}, {"end": {"date": "2026-12-14"}}):
+            self.assertFalse(confirms_event(dict(event, **delta), expected))
 
     def test_token_validation(self):
         with self.assertRaises(ValueError):

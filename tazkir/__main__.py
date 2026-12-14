@@ -7,8 +7,11 @@ import json
 import os
 import re
 import secrets
+import signal
+import sqlite3
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -161,6 +164,9 @@ class App:
 
     def deliver_due(self):
         now = int(self.clock().timestamp())
+        self.db.stale(self.owner, now)
+        if self.db.reminder_retry_at() > now:
+            return
         for row in self.db.due(self.owner, now):
             pid = row["id"]
             if now - row["due"] > 3600:
@@ -169,19 +175,49 @@ class App:
                 p = json.loads(row["body"])
                 try:
                     self.tg.send(self.owner, self.describe(p))
-                except VendorError:
+                except VendorError as e:
+                    if e.status == 429:
+                        # A provider-confirmed rejection did not deliver; timeouts may have.
+                        retry_at = int(self.clock().timestamp()) + (e.retry_after or 30)
+                        self.db.retry(pid, self.owner, retry_at)
+                        return
                     self.db.transition(pid, self.owner, "sending", "uncertain")
                     print("Reminder delivery not verified; see /reminders.", file=sys.stderr, flush=True)
                 else:
                     self.db.transition(pid, self.owner, "sending", "sent")
 
-    def poll(self):
-        self.deliver_due()
-        for update in self.tg.call("getUpdates", offset=self.db.offset(), timeout=8,
-                                   limit=20, allowed_updates=["message", "callback_query"]):
-            self.handle(update)
-            self.db.checkpoint(update["update_id"] + 1)
+    def poll(self, *, deliver_inline=True):
+        if deliver_inline:
             self.deliver_due()
+        offset = self.db.offset(int(self.clock().timestamp()))
+        updates = self.tg.call("getUpdates", offset=offset, timeout=8, limit=20,
+                               allowed_updates=["message", "callback_query"])
+        if not isinstance(updates, list):
+            raise VendorError("invalid update feed")
+        for update in updates:
+            uid = update.get("update_id") if isinstance(update, dict) else None
+            if type(uid) is not int or uid < offset:
+                continue
+            self.handle(update)
+            offset = uid + 1
+            self.db.checkpoint(offset, int(self.clock().timestamp()))
+            if deliver_inline:
+                self.deliver_due()
+
+
+def schedule_worker(path, tg, owner, zone, stop):
+    db = Store(path)
+    app = App(tg, None, db, owner, zone)
+    try:
+        while not stop.is_set():
+            try:
+                app.deliver_due()
+            except (OSError, RuntimeError, sqlite3.Error):
+                # Keep the worker alert without including local paths or payloads.
+                print("Reminder worker could not access its state.", file=sys.stderr, flush=True)
+            stop.wait(2)
+    finally:
+        db.close()
 
 
 def setup(path):
@@ -191,7 +227,11 @@ def setup(path):
     ZoneInfo(tz)
     tg_token = getpass.getpass("Telegram bot token, from @BotFather: ").strip()
     tg = Telegram(tg_token)
-    me = tg.call("getMe")
+    me, hook = tg.call("getMe"), tg.call("getWebhookInfo")
+    if (not isinstance(me, dict) or me.get("is_bot") is not True or me.get("id") != tg.bot_id or
+            not re.fullmatch(r"[A-Za-z0-9_]{5,64}", str(me.get("username", ""))) or
+            not isinstance(hook, dict) or hook.get("url") != ""):
+        raise ValueError("use a dedicated Telegram bot without a webhook")
     print("Use a new dedicated bot; stop any other poller before continuing.")
     code = secrets.token_urlsafe(14)
     print("In a PRIVATE chat with @" + me["username"] + ", send exactly:\n/pair " + code, flush=True)
@@ -220,6 +260,20 @@ def setup(path):
     print("Pairing saved. Run python3 -m tazkir to start.")
 
 
+def open_lock(directory):
+    fd = os.open(directory / "run.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("lock must be a regular file")
+    lock = os.fdopen(fd, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise ValueError("another instance already uses this configuration") from None
+    return lock
+
+
 def main():
     args = argparse.ArgumentParser(description="Tazkir personal assistant")
     args.add_argument("--config", default="~/.config/tazkir/config.json")
@@ -232,14 +286,15 @@ def main():
         if a.command == "setup":
             setup(path)
             return
-        if path.is_symlink() or stat.S_IMODE(path.stat().st_mode) & 0o077:
+        if path.is_symlink() or not path.is_file() or stat.S_IMODE(path.stat().st_mode) & 0o077:
             raise ValueError("configuration must be a private regular file (chmod 600)")
         cal_path = path.parent / "google-calendar.json"
         if a.command == "google-setup":
             if not a.google_client_json:
                 raise ValueError("google-setup requires --google-client-json")
             from .calendar import enroll
-            enroll(a.google_client_json, cal_path)
+            with open_lock(path.parent):
+                enroll(a.google_client_json, cal_path)
             print("Dedicated Tazkir calendar configured. Restart the bot.")
             return
         calendar = None
@@ -251,27 +306,43 @@ def main():
         owner = config["owner"]
         if type(owner) is not int or owner <= 0:
             raise ValueError("invalid owner")
-        with (path.parent / "run.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("another instance already uses this configuration") from None
-            db = Store(path.parent / "assistant.sqlite3")
-            db.checkpoint(config.get("start_offset", 0))
+        with open_lock(path.parent):
+            tg = Telegram(config["telegram_token"])
+            zone = ZoneInfo(config["timezone"])
+            db_path = path.parent / "assistant.sqlite3"
+            for state in (db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
+                if state.is_symlink() or state.exists() and not state.is_file():
+                    raise ValueError("state must consist of regular files")
+            db = Store(db_path)
+            db.bind(owner, tg.bot_id)
+            start_offset = config.get("start_offset", 0)
+            if type(start_offset) is not int or start_offset < 0:
+                raise ValueError("invalid pairing offset")
+            db.initialize_cursor(start_offset, int(time.time()))
             db.recover(owner)
             planner = Planner(config["openai_api_key"], config.get("openai_model", "gpt-4.1-mini"),
                               config.get("anthropic_api_key"))
-            app = App(Telegram(config["telegram_token"]), planner, db, owner, ZoneInfo(config["timezone"]), calendar=calendar)
+            app = App(tg, planner, db, owner, zone, calendar=calendar)
+            stop = threading.Event()
+            worker = threading.Thread(target=schedule_worker, args=(db_path, tg, owner, zone, stop),
+                                      name="reminder-worker")
+            worker.start()
             print("Tazkir is running.", flush=True)
             delay = 1
-            while True:
-                try:
-                    app.poll()
-                    delay = 1
-                except (VendorError, ValueError, KeyError, TypeError) as e:
-                    print("Polling interrupted: " + type(e).__name__ + "; retrying.", file=sys.stderr, flush=True)
-                    time.sleep(delay)
-                    delay = min(delay * 2, 30)
+            try:
+                while True:
+                    try:
+                        app.poll(deliver_inline=False)
+                        delay = 1
+                    except (VendorError, ValueError, KeyError, TypeError) as e:
+                        print("Polling interrupted: " + type(e).__name__ + "; retrying.", file=sys.stderr, flush=True)
+                        wait = e.retry_after if isinstance(e, VendorError) else None
+                        time.sleep(wait or delay)
+                        delay = min(delay * 2, 30)
+            finally:
+                stop.set()
+                worker.join()
+                db.close()
     except KeyboardInterrupt:
         return
     except (OSError, ValueError, KeyError, VendorError, ZoneInfoNotFoundError, ModuleNotFoundError) as e:
@@ -281,5 +352,10 @@ def main():
         raise SystemExit(1) from None
 
 
+def terminate(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     main()
