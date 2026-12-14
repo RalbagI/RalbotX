@@ -11,8 +11,8 @@
 3. שכפלו את הריפו והריצו מתוך התיקייה:
 
 ```sh
-git clone --recurse-submodules https://github.com/RalbagI/RalbagX.git
-cd RalbagX
+git clone --recurse-submodules https://github.com/RalbagI/RalbotX.git
+cd RalbotX
 python3 -m tazkir setup
 python3 -m tazkir
 ```
